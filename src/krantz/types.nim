@@ -92,6 +92,18 @@ type
     commands*: seq[SimpleCommand]
     background*: bool
 
+  JobState* = enum
+    jsRunning
+    jsStopped
+    jsDone
+
+  Job* = object
+    id*: int
+    pgid*: int
+    cmdline*: string
+    state*: JobState
+    exitCode*: int
+
   PipelineSep* = enum
     psSequential
     psAndThen
@@ -112,3 +124,6 @@ type
     lastCwd*: string
     cachedBranch*: string
     vars*: TableRef[string, string]
+    aliases*: TableRef[string, string]
+    dirStack*: seq[string]
+    jobs*: seq[Job]

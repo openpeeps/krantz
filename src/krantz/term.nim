@@ -192,8 +192,10 @@ proc addCandidates(self: var Noise, text: string, dirsOnly: bool): int =
       result = matches.len
 
 const shellBuiltins = [
-  "alias", "bg", "cd", "clear", "echo", "env", "exit", "export", "fg",
-  "history", "jobs", "kill", "logout", "pwd", "source", "unset", "wait"
+  "alias", "unalias", "cd", "pushd", "popd", "dirs", "clear", "command", ":",
+  "echo", "env", "exit", "logout", "export", "help", "history", "kill",
+  "pwd", "source", ".", "trash", "type", "which", "unset",
+  "jobs", "fg", "bg", "wait"
 ]
 
 var gCommandCache = ""

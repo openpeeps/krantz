@@ -9,7 +9,42 @@ import boogie/stores/rdbms
 import ./krantz/private/noise
 import krantz/[config, env, history, parser, executor, policy, prompt, term, types, expansion, chat, llm]
 
-proc runShell() =
+proc executeOneLine(line: string,
+    state: var ShellState): tuple[code: int, policyBlocked: bool] =
+  ## Executes one already-read command line and returns its exit code.
+  ## Shared by the REPL loop, script mode (`-c` / script file), and
+  ## ~/.krantzrc processing. Alias expansion happens before parsing;
+  ## $? is seeded from the previous line's exit code before expansion.
+  let trimmed = line.strip()
+  if trimmed.len == 0:
+    return (state.lastExitCode, false)
+  if isChatCommand(trimmed):
+    result.code = handleChatCommand(trimmed)
+    state.lastExitCode = result.code
+    return
+  let aliasExpanded = expandAliases(trimmed, state.aliases)
+  let parsed = parseLine(aliasExpanded)
+  if state.vars == nil:
+    state.vars = newTable[string, string]()
+  state.vars["?"] = $state.lastExitCode
+  let expanded = expandLine(parsed, state.vars)
+  var policyBlocked = false
+  block checkPolicy:
+    for pipe in expanded.pipelines:
+      for cmd in pipe.commands:
+        if cmd.args.len == 0: continue
+        let policyResult = state.policy.checkArgs(cmd.args)
+        if policyResult.kind == prDenied:
+          stderr.writeLine policyResult.message
+          policyBlocked = true
+          break checkPolicy
+  if policyBlocked:
+    state.lastExitCode = 1
+  else:
+    state.lastExitCode = executeParsedLine(expanded, state)
+  result = (state.lastExitCode, policyBlocked)
+
+proc runShell(scriptLines: seq[string] = @[], scriptMode = false): int =
   loadShellEnv()
   let cfg = loadConfig()
   let engine = newPolicyEngine(cfg)
@@ -19,11 +54,13 @@ proc runShell() =
     lastExitCode: 0,
     shouldExit: false,
     prevDir: "",
-    vars: newTable[string, string]()
+    vars: newTable[string, string](),
+    aliases: newTable[string, string](),
+    dirStack: @[]
   )
   var historyList: seq[string] = @[]
 
-  let interactive = isTerminal(0)
+  let interactive = if scriptMode: false else: isTerminal(0)
 
   proc ensureHistory() =
     # History is read once from the store into the in-memory (noise) history so
@@ -42,8 +79,20 @@ proc runShell() =
     let profilePath = os.getHomeDir() / ".profile"
     if os.fileExists(profilePath):
       discard sourceFile(profilePath)
+    # ~/.krantzrc runs in-process (full builtin state) before the first
+    # prompt. Unlike `source`, which only captures exported env vars
+    # from a delegated shell, rc lines execute through the normal path.
+    let rcPath = os.getHomeDir() / ".krantzrc"
+    if os.fileExists(rcPath):
+      try:
+        for rcLine in readFile(rcPath).splitLines():
+          discard executeOneLine(rcLine, state)
+      except OSError:
+        discard
     emitCurrentDir(getCurrentDir())
     ensureHistory()
+
+  var scriptIdx = 0
 
   while not state.shouldExit:
     let cwd = getCurrentDir()
@@ -57,7 +106,13 @@ proc runShell() =
 
     var line = ""
 
-    if interactive:
+    if scriptMode:
+      if scriptIdx >= scriptLines.len:
+        state.shouldExit = true
+        break
+      line = scriptLines[scriptIdx]
+      inc scriptIdx
+    elif interactive:
       let promptStyler = makePromptStyler(state.lastExitCode, state.config.prompt, state.cachedBranch)
       let (success, input) = readLineInput(promptStyler)
       if not success:
@@ -86,33 +141,8 @@ proc runShell() =
     if trimmed.len == 0:
       continue
 
-    if isChatCommand(trimmed):
-      state.lastExitCode = handleChatCommand(trimmed)
-      ensureHistory()
-      if historyList.len == 0 or historyList[^1] != trimmed:
-        addHistory(state, trimmed)
-        historyList.add(trimmed)
-        gNoise.historyAdd(trimmed)
-      continue
-
-    let parsed = parseLine(trimmed)
-    let expanded = expandLine(parsed, state.vars)
-
-    var policyBlocked = false
-    block checkPolicy:
-      for pipe in expanded.pipelines:
-        for cmd in pipe.commands:
-          if cmd.args.len == 0: continue
-          let policyResult = engine.check(cmd.args[0])
-          if policyResult.kind == prDenied:
-            stderr.writeLine policyResult.message
-            policyBlocked = true
-            break checkPolicy
-
-    if policyBlocked:
-      state.lastExitCode = 1
-    else:
-      state.lastExitCode = executeParsedLine(expanded, state)
+    let runResult = executeOneLine(trimmed, state)
+    if not scriptMode and not runResult.policyBlocked:
       let cmdName = trimmed.split()[0]
       if cmdName != "history" and cmdName != "exit":
         ensureHistory()
@@ -120,8 +150,10 @@ proc runShell() =
           addHistory(state, trimmed)
           historyList.add(trimmed)
           gNoise.historyAdd(trimmed)
-    if state.config.prompt.git:
+    if not scriptMode and state.config.prompt.git:
       state.cachedBranch = getGitBranch()
+
+  result = state.lastExitCode
 
 proc printUsage() =
   echo "Usage: krantz [command]"
@@ -138,6 +170,8 @@ proc printUsage() =
   echo "  llm list             List configured LLM providers"
   echo "  llm use <provider>   Set the default LLM provider"
   echo "  help                 Show this help"
+  echo "  -c <command>         Run command and exit"
+  echo "  <script>             Run script file and exit"
   echo ""
   echo "Run without arguments to enter the REPL shell."
 
@@ -226,10 +260,25 @@ proc doComplete(word: string) =
     for c in candidates:
       echo c
 
+proc runScriptFile(path: string): int =
+  var lines: seq[string] = @[]
+  try:
+    lines = readFile(path).splitLines()
+  except OSError:
+    stderr.writeLine "krantz: cannot read script: ", path
+    return 1
+  runShell(lines, scriptMode = true)
+
 proc dispatchCli(args: seq[string]) =
   if args.len == 0 or args[0] in ["help", "--help", "-h"]:
     printUsage()
     return
+
+  if args[0] in ["-c", "--command"]:
+    if args.len < 2:
+      stderr.writeLine "usage: krantz -c <command>"
+      quit(1)
+    quit(runShell(@[args[1]], scriptMode = true))
 
   case args[0]
   of "config":
@@ -278,6 +327,10 @@ proc dispatchCli(args: seq[string]) =
       stderr.writeLine "usage: krantz llm [<provider>|list|use <provider>]"
       quit(1)
   else:
+    if args[0] == "--" and args.len > 1:
+      quit(runScriptFile(args[1]))
+    if fileExists(args[0]):
+      quit(runScriptFile(args[0]))
     stderr.writeLine "krantz: unknown command: ", args[0]
     printUsage()
     quit(1)
@@ -285,6 +338,6 @@ proc dispatchCli(args: seq[string]) =
 when isMainModule:
   let args = commandLineParams()
   if args.len == 0:
-    runShell()
+    discard runShell()
   else:
     dispatchCli(args)

@@ -1012,6 +1012,235 @@ suite "krantz interactive":
         checkpoint "outside a repo, git checkout completes nothing (no files)"
         check ("git checkout " in seg) and ("alpha" notin seg)
 
+  test "assignments":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    discard sh.runCmd("FOO=bar")
+    var seg = sh.runCmd("echo MARK$FOO")
+    checkpoint "FOO=bar persists as a shell variable"
+    check "MARKbar" in seg
+
+    seg = sh.runCmd("FOO=prefixval printenv FOO")
+    checkpoint "leading assignment becomes the child environment"
+    check "prefixval" in seg
+
+    seg = sh.runCmd("echo MARK FOO=bar")
+    checkpoint "NAME=value after the command stays a literal argument"
+    check "MARK FOO=bar" in seg
+
+    seg = sh.runCmd("export BARVAL=bazval")
+    seg = sh.runCmd("echo MARK$BARVAL")
+    checkpoint "export NAME=value sets the variable"
+    check "MARKbazval" in seg
+
+    discard sh.runCmd("FOO=bar")
+    seg = sh.runCmd("export FOO")
+    seg = sh.runCmd("printenv FOO")
+    checkpoint "export NAME exports an existing shell variable"
+    check "bar" in seg
+
+    discard sh.runCmd("false")
+    seg = sh.runCmd("echo MARKCODE$?")
+    checkpoint "$? is the previous exit code"
+    check "MARKCODE1" in seg
+
+    seg = sh.runCmd("echo MARKX${?}Y")
+    checkpoint "${?} works embedded in a word"
+    check "MARKX0Y" in seg
+
+  test "policy-paths":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    let victim = fix.work / "victim.txt"
+    writeFile(victim, "keep me")
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    var seg = sh.runCmd("/bin/rm victim.txt")
+    checkpoint "/bin/rm denied by basename policy"
+    check "command denied by policy" in seg
+    checkpoint "file not removed by /bin/rm"
+    check fileExists(victim)
+
+    seg = sh.runCmd("sudo rm victim.txt")
+    checkpoint "sudo rm denied by prefix unwrapping"
+    check "command denied by policy" in seg
+    check fileExists(victim)
+
+    seg = sh.runCmd("command rm victim.txt")
+    checkpoint "command rm denied by prefix unwrapping"
+    check "command denied by policy" in seg
+    check fileExists(victim)
+
+  test "builtins-lookup":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    var seg = sh.runCmd("type cd")
+    checkpoint "type cd reports a builtin"
+    check "cd is a shell builtin" in seg
+
+    seg = sh.runCmd("which git")
+    checkpoint "which git resolves via PATH"
+    check "/git" in seg
+
+    seg = sh.runCmd("command -v git")
+    checkpoint "command -v git prints the path"
+    check "/git" in seg
+
+    seg = sh.runCmd("command -V cd")
+    checkpoint "command -V cd reports a builtin"
+    check "cd is a shell builtin" in seg
+
+    seg = sh.runCmd(":")
+    seg = sh.runCmd("echo MARKAFTERNOOP")
+    checkpoint ": is a no-op that succeeds"
+    check "MARKAFTERNOOP" in seg
+
+    seg = sh.runCmd("help")
+    checkpoint "help lists builtins in the REPL"
+    check "krantz builtins" in seg
+
+  test "dirs-stack":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    var seg = sh.runCmd("pushd subdir")
+    checkpoint "pushd enters subdir and prints the stack"
+    check (fix.work / "subdir") in seg
+    seg = sh.runCmd("pwd")
+    checkpoint "pwd after pushd is subdir"
+    check (fix.work / "subdir") in seg
+
+    seg = sh.runCmd("dirs")
+    checkpoint "dirs shows current and stacked directories"
+    check (fix.work / "subdir") in seg and fix.work in seg
+
+    seg = sh.runCmd("popd")
+    seg = sh.runCmd("pwd")
+    checkpoint "popd returns to the previous directory"
+    check (fix.work / "subdir") notin seg and fix.work in seg
+
+  test "aliases":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    discard sh.runCmd("alias ll='echo MARKLL'")
+    var seg = sh.runCmd("ll")
+    checkpoint "simple alias expands and runs"
+    check "MARKLL" in seg
+
+    discard sh.runCmd("alias up='tr a-z A-Z'")
+    seg = sh.runCmd("echo abc | up")
+    checkpoint "alias expands in a later pipeline stage"
+    check "ABC" in seg
+
+    seg = sh.runCmd("type ll")
+    checkpoint "type reports an alias"
+    check "ll is aliased to" in seg
+
+    discard sh.runCmd("alias loop='loop'")
+    seg = sh.runCmd("loop")
+    checkpoint "self-recursive alias terminates (command not found, no hang)"
+    check "command not found: loop" in seg
+
+    discard sh.runCmd("unalias ll")
+    seg = sh.runCmd("ll")
+    checkpoint "unalias removes the alias"
+    check "command not found: ll" in seg
+
+  test "jobs":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    let stopper = fix.work / "stopself.sh"
+    writeFile(stopper, "#!/bin/sh\nkill -STOP $$\necho RESUMED\n")
+    setFilePermissions(stopper, {fpUserExec, fpUserWrite, fpUserRead,
+        fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    var seg = sh.runCmd("sleep 2 &")
+    checkpoint "background job announces [1]"
+    check "[1]" in seg
+
+    seg = sh.runCmd("jobs")
+    checkpoint "jobs lists the running job"
+    check "Running" in seg and "sleep 2" in seg
+
+    seg = sh.runCmd("fg")
+    checkpoint "fg echoes the job and waits for it"
+    check "sleep 2" in seg
+
+    seg = sh.runCmd("sleep 0.2 &")
+    sleep(500)
+    seg = sh.runCmd("echo MARKDONE")
+    checkpoint "finished job is reaped with a Done notice"
+    check "[1] Done" in seg and "MARKDONE" in seg
+
+    seg = sh.runCmd("./stopself.sh &")
+    seg = sh.runCmd("sleep 0.3")
+    seg = sh.runCmd("jobs")
+    checkpoint "self-stopped job shows as Stopped"
+    check "Stopped" in seg and "stopself" in seg
+
+    seg = sh.runCmd("bg; wait")
+    checkpoint "bg resumes the stopped job and wait reaps it"
+    check "stopself" in seg and "RESUMED" in seg
+
+    seg = sh.runCmd("fg")
+    checkpoint "fg with no jobs fails cleanly"
+    check "no such job" in seg
+
+  test "krantzrc":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    writeFile(fix.home / ".krantzrc",
+      "alias rcl='echo MARKRCALIAS'\nRCVAR=rcval\n")
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    var seg = sh.runCmd("rcl")
+    checkpoint ".krantzrc alias is active at the first prompt"
+    check "MARKRCALIAS" in seg
+
+    seg = sh.runCmd("echo MARK$RCVAR")
+    checkpoint ".krantzrc variable is set"
+    check "MARKrcval" in seg
+
+  test "git-worktree-prompt":
+    let repo = createTempDir("krantz-git-", "", "/tmp")
+    defer: removeDir(repo)
+    if not makeGitRepo(repo):
+      fail()
+    else:
+      let fix = newFixture()
+      defer: fix.cleanup()
+      let wt = fix.root / "wt"
+      discard execCmdEx("git worktree add " & quoteShell(wt) & " feature",
+          workingDir = repo, env = cliEnv(fix),
+          options = {poStdErrToStdOut, poUsePath})
+      var sh = newShell(fix, cwd = wt)
+      defer: sh.close()
+      require sh.waitPrompt()
+      checkpoint "prompt shows feature inside a linked worktree"
+      check "git:(feature)" in sh.segment(0)
+
   test "chat-offline":
     let fix = newFixture()
     defer: fix.cleanup()
@@ -1076,6 +1305,28 @@ suite "krantz interactive":
             ["complete", "git -C " & repo2 & " checkout ze"], cwd = repo)
         checkpoint "complete \"git -C <dir> checkout ze\" -> zeta from <dir>"
         check outC.splitLines().filterIt(it.len > 0) == @["zeta"]
+
+  test "cli-script-mode":
+    let fix = newFixture()
+    defer: fix.cleanup()
+
+    let (outC, codeC) = runCli(fix, ["-c", "echo MARKC"])
+    checkpoint "krantz -c runs the command and exits 0"
+    check codeC == 0 and "MARKC" in outC
+
+    let (_, codeFail) = runCli(fix, ["-c", "false"])
+    checkpoint "krantz -c propagates the exit code"
+    check codeFail == 1
+
+    let scriptPath = fix.work / "script.kr"
+    writeFile(scriptPath, "echo MARKSCRIPT\nMYVAR=scriptval\necho VAL$MYVAR\n")
+    let (outS, codeS) = runCli(fix, [scriptPath])
+    checkpoint "krantz <script> runs the file with shell variables"
+    check codeS == 0 and "MARKSCRIPT" in outS and "VALscriptval" in outS
+
+    let (outBad, codeBad) = runCli(fix, ["nosuchcommandxyz"])
+    checkpoint "unknown command still exits 1 with usage"
+    check codeBad == 1 and "unknown command" in outBad
 
   test "cli-config":
     let fix = newFixture()

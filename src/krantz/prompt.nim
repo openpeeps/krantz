@@ -41,17 +41,34 @@ proc getCwd*(): string =
   except OSError:
     "[not found]"
 
+proc branchFromHead(headPath: string): string =
+  if not fileExists(headPath):
+    return ""
+  let head = readFile(headPath).strip()
+  if head.startsWith("ref: refs/heads/"):
+    return head[16..^1]
+  elif head.len > 0:
+    return head[0..<7]
+  ""
+
 proc getGitBranch*(): string =
   var dir = getCurrentDir()
   while true:
-    if dirExists(dir / ".git"):
-      let headPath = dir / ".git" / "HEAD"
-      if fileExists(headPath):
-        let head = readFile(headPath).strip()
-        if head.startsWith("ref: refs/heads/"):
-          return head[16..^1]
-        elif head.len > 0:
-          return head[0..<7]
+    let dotGit = dir / ".git"
+    if dirExists(dotGit):
+      return branchFromHead(dotGit / "HEAD")
+    if fileExists(dotGit):
+      # Linked worktree or submodule: `.git` is a file pointing at the
+      # real git dir (`gitdir: <path>`), whose HEAD names the branch.
+      try:
+        for line in readFile(dotGit).splitLines():
+          if line.startsWith("gitdir:"):
+            var target = line["gitdir:".len..^1].strip()
+            if target.len > 0 and not target.isAbsolute():
+              target = dir / target
+            return branchFromHead(target / "HEAD")
+      except OSError:
+        discard
       return ""
     let parent = dir.parentDir()
     if parent.len == 0 or parent == dir: break

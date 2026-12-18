@@ -21,14 +21,16 @@
 - Git-aware completion: subcommands, branches/tags for checkout/switch/merge, remotes for push/pull
 - Local executables run by bare name (no `./` needed; `PATH` lookup still wins)
 - POSIX-style expansion: tilde, env vars, command substitution, glob (via delegated shell)
-- Variable assignment (`FOO=bar`) with `export` / `unset`
-- Pipelines, redirections, background processes, conditional operators
-- Policy engine to deny dangerous commands
+- Variable assignment (`FOO=bar`) with `export` / `unset`, `$?` exit-code variable
+- Pipelines, redirections, conditional operators, and job control (`jobs`, `fg`, `bg`, `wait` for `&` pipelines)
+- Policy engine to deny dangerous commands (matched by basename, through `sudo`/`command`/`env` prefixes)
 - Persistent storage for history
 - Styled configurable prompt (user, host, git, cwd)
 - OSC 7 terminal cwd tracking
-- YAML configuration (`~/.krantz/config.yaml`)
-- Builtins: `cd`, `exit`, `history`, `trash`, `export`, `unset`
+- YAML configuration (`~/.krantz/config.yaml`), startup lines in `~/.krantzrc`
+- Scripting via `krantz -c <command>` or `krantz <script>`, with exit-code propagation
+- Aliases (`alias` / `unalias`, command-position expansion)
+- Builtins: `cd`, `pushd`, `popd`, `dirs`, `exit`, `logout`, `history`, `trash`, `export`, `unset`, `alias`, `unalias`, `type`, `which`, `command`, `help`, `clear`, `:`, `jobs`, `fg`, `bg`, `wait`
 
 ## Install
 You need nim. Once built add it to your `/etc/shells`, then in Terminal app add the absolute path
@@ -48,11 +50,13 @@ Commands:
   config deny list     List denied commands
   config deny add      <cmd>  Add command to deny list
   config deny remove   <cmd>  Remove command from deny list
-  complete <word>      Generate shell completions
+  complete <word...>   Generate shell completions (e.g. complete "git checkout ")
   llm <provider>       Store an LLM provider (address, key, model)
   llm list             List configured LLM providers
   llm use <provider>   Set the default LLM provider
   help                 Show this help
+  -c <command>         Run command and exit
+  <script>             Run script file and exit
 ```
 
 ### Krantz Config
@@ -71,8 +75,10 @@ prompt:
   user: false       # show username in the cmd line
   host: false       # show hostname in the cmd line
   git: true         # enable git branch status
-  cwdShort: false  
+  cwdShort: false
 ```
+
+Startup lines (aliases, variables, `cd`, ...) can also live in `~/.krantzrc`, which krantz executes in-process before the first prompt. The deny policy matches commands by basename, so `rm`, `./rm`, and `/bin/rm` are all denied, including through `sudo`/`command`/`env` prefixes. One known gap: command substitution is delegated to `/bin/sh` during expansion, before the policy check, so a denied command inside `$(...)` is not caught.
 
 ## Line Editing
 
@@ -139,25 +145,24 @@ Redirections compose with pipes (a `2>` inside a pipeline applies to that comman
 
 Ideas and planned features to evolve krantz into a full-featured ZSH/bash alternative:
 
-- **Job control** ~ `fg`, `bg`, `jobs`, `Ctrl-Z` suspend/resume
-- **Completion system** ~ command-specific completions (git branches, npm packages, SSH hosts, Makefile targets), programmable completion akin to `zsh-completions`
+- **Job control** ~ `fg`, `bg`, `jobs`, `wait` done; `Ctrl-Z` suspend/resume still missing
+- **Completion system** ~ git completions done (subcommands, branches/tags, remotes, flags); generic per-command completers (npm packages, SSH hosts, Makefile targets), programmable completion akin to `zsh-completions` still missing
 - **Syntax highlighting** ~ real-time highlighting of the input line
 - **Autosuggestions** ~ grayed-out history-based suggestions as you type (fish/zsh-autosuggestions style)
 - **Vim mode** ~ vi keybindings with visual/insert/normal modes
-- **Directory stack** ~ `pushd`/`popd`/`dirs` for fast directory hopping
 - **Directory jumper** ~ fuzzy directory navigation via `z`/`zoxide`-style frecency
 - **Plugin system** ~ load external modules without recompiling the shell
 - **Prompt themes** ~ user-switchable prompt presets with colors, segments, and status indicators
-- **Alias system** ~ global and suffix aliases, alias expansion hints
+- **Alias expansion hints** ~ global and suffix aliases (basic command-position aliases done)
 - **Keybinding config** ~ user-definable keybindings via YAML
 - **History substring search** ~ type part of a command, press up-arrow to match (like `history-substring-search`)
 - **Fuzzy matching** ~ integrate `fzf` for `Ctrl-T` file search, `Ctrl-R` history reverse search
-- **Built-in help** ~ `help` builtin with support for builtins, config, and keybindings
+- **Built-in help topics** ~ `help <topic>` for builtins, config, and keybindings (basic `help` done)
 - **Session persistence** ~ save/restore REPL state (cwd, variables, history position)
 - **LLM integration** ~ inline AI suggestions, natural-language-to-command translation
 - **Config hot-reload** ~ apply config changes without restarting the shell
 - **Mouse support** ~ click-to-position cursor in the REPL input line
-- **Shell scripting** ~ execute `.krantzrc` and script files with krantz builtins
+- **Shell scripting** ~ `.krantzrc`, `krantz -c`, and script files done; shell functions and arrays still missing
 
 ### ❤ Contributions & Support
 - 🐛 Found a bug? [Create a new Issue](https://github.com/openpeeps/krantz/issues)

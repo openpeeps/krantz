@@ -6,6 +6,7 @@
 
 import std/[algorithm, os, strutils, posix, tables]
 import ./types
+import ./parser
 
 proc tildeExpand*(word: string): string =
   if word.len == 0 or word[0] != '~': return word
@@ -33,6 +34,13 @@ proc isSimpleVarRef(word: string): bool =
     result = i >= word.len
 
 proc expandSimpleVar(word: string; vars: TableRef[string, string]): string =
+  # Special parameters resolved by krantz itself, never by the delegated
+  # shell (whose $? and $$ would describe the `sh -c printf` child).
+  if word == "$?" or word == "${?}":
+    if vars != nil and vars.hasKey("?"): return vars["?"]
+    return "0"
+  if word == "$$" or word == "${$}":
+    return $getpid()
   var varName: string
   var i = 1
   if word[i] == '{':
@@ -76,10 +84,36 @@ proc executeAndCapture(cmd: string): string =
   while result.len > 0 and result[^1] == '\n':
     result.setLen(result.len - 1)
 
+proc substituteSpecialVars(word: string,
+    vars: TableRef[string, string]): string =
+  ## Replaces $?/$$/${?}/${$} embedded in a larger word with krantz's own
+  ## values. Without this the word delegates to /bin/sh, whose $? is the
+  ## delegated child's (always 0 for the printf probe).
+  proc specialValue(kind: char): string =
+    if kind == '?':
+      if vars != nil and vars.hasKey("?"): return vars["?"]
+      return "0"
+    result = $getpid()
+  var i = 0
+  while i < word.len:
+    if word[i] == '$' and i + 1 < word.len:
+      if word[i+1] in {'?', '$'}:
+        result.add specialValue(word[i+1])
+        i += 2
+        continue
+      if word[i+1] == '{' and i + 3 < word.len and
+          word[i+2] in {'?', '$'} and word[i+3] == '}':
+        result.add specialValue(word[i+2])
+        i += 4
+        continue
+    result.add word[i]
+    inc i
+
 proc expandWordViaShell*(word: string; vars: TableRef[string, string]): string =
   var savedEnv: seq[(string, string)] = @[]
   if vars != nil:
     for k, v in vars.pairs:
+      if k == "?": continue  # special parameter, not an env var
       savedEnv.add((k, os.getEnv(k)))
       os.putEnv(k, v)
 
@@ -162,6 +196,8 @@ proc isAssignment(word: string; quoteKind: QuoteKind): bool =
 
 proc expandWord*(word: string; quoteKind: QuoteKind; vars: TableRef[string, string]): seq[string] =
   var w = word
+  if quoteKind != qkSingle:
+    w = substituteSpecialVars(w, vars)
 
   if quoteKind == qkNone and w.len > 0 and w[0] == '~':
     w = tildeExpand(w)
@@ -178,7 +214,7 @@ proc expandWord*(word: string; quoteKind: QuoteKind; vars: TableRef[string, stri
     result = @[w]
 
 proc expandRedirTarget(target: string; vars: TableRef[string, string]): string =
-  var t = target
+  var t = substituteSpecialVars(target, vars)
   if t.len > 0 and t[0] == '~':
     t = tildeExpand(t)
   if t.contains('$') or t.contains('`'):
@@ -196,11 +232,16 @@ proc expandLine*(parsed: ParsedLine; vars: TableRef[string, string]): ParsedLine
 
       var newArgs: seq[string] = @[]
       var newQuotes: seq[QuoteKind] = @[]
+      var assigns: seq[(string, string)] = @[]
+      var seenCommand = false
       var i = 0
       while i < cmd.args.len:
         let arg = cmd.args[i]
         let qk = if i < cmd.argQuotes.len: cmd.argQuotes[i] else: qkNone
-        if isAssignment(arg, qk) and arg.endsWith('='):
+        # Assignments are only leading words before the command name
+        # (`FOO=bar cmd`, or a line of pure assignments). A `NAME=value`
+        # word after the command is an ordinary argument (`echo FOO=bar`).
+        if not seenCommand and isAssignment(arg, qk):
           let eq = arg.find('=')
           let varName = arg[0..eq-1]
           var varValue = arg[eq+1..^1]
@@ -208,6 +249,7 @@ proc expandLine*(parsed: ParsedLine; vars: TableRef[string, string]): ParsedLine
              i + 1 < cmd.argQuotes.len and cmd.argQuotes[i+1] == qkDouble:
             varValue = cmd.args[i+1]
             inc i
+          varValue = substituteSpecialVars(varValue, vars)
           if varValue.contains('~') or varValue.contains('$') or varValue.contains('`'):
             if isSimpleVarRef(varValue):
               varValue = expandSimpleVar(varValue, vars)
@@ -215,19 +257,134 @@ proc expandLine*(parsed: ParsedLine; vars: TableRef[string, string]): ParsedLine
               varValue = expandWordViaShell(varValue, vars)
             if varValue.len > 0 and varValue[0] == '~':
               varValue = tildeExpand(varValue)
-          if cmd.args.len == 1 and cmd.redirects.len == 0:
-            if vars != nil: vars[varName] = varValue
-          else:
-            cmd.envVars.add((varName, varValue))
+          assigns.add((varName, varValue))
         else:
+          seenCommand = true
           let expanded = expandWord(arg, qk, vars)
           for e in expanded:
             newArgs.add(e)
             newQuotes.add(qk)
         inc i
+      if newArgs.len == 0 and cmd.redirects.len == 0:
+        # Pure assignment line: set shell variables persistently.
+        for assign in assigns:
+          if vars != nil: vars[assign[0]] = assign[1]
+      else:
+        cmd.envVars = assigns
       cmd.args = newArgs
       cmd.argQuotes = newQuotes
 
       for redir in cmd.redirects.mitems:
         if redir.target.len > 0:
           redir.target = expandRedirTarget(redir.target, vars)
+
+# --------------------------------------------------------------------------- #
+# alias expansion (text level, before parsing)
+# --------------------------------------------------------------------------- #
+#
+# Aliases expand only in command position (start of a pipeline segment,
+# after `|`, `;`, `&&`, `||`, `&`, or leading assignments), mirroring
+# POSIX shells. Expansion works on lexer tokens and re-serializes the
+# line, so an alias body may itself contain pipelines and operators.
+# `active` guards against recursion (`alias a='a -l'`, cycles a->b->a).
+
+proc expandAliasTokens(tokens: seq[Token], aliases: TableRef[string, string],
+    active: seq[string]): seq[Token] =
+  var expectCommand = true
+  var redirTarget = false
+  for tok in tokens:
+    if tok.kind == tokEOF:
+      continue
+    if tok.kind == tokWord:
+      if redirTarget:
+        result.add tok
+        redirTarget = false
+        continue
+      if expectCommand and tok.quoteKind == qkNone and
+          aliases.hasKey(tok.value) and tok.value notin active:
+        var bodyTokens: seq[Token] = @[]
+        for t in lexLine(aliases[tok.value]):
+          if t.kind != tokEOF:
+            bodyTokens.add t
+        let expandedBody = expandAliasTokens(bodyTokens, aliases,
+          active & tok.value)
+        for t in expandedBody:
+          result.add t
+        if expandedBody.len == 0:
+          expectCommand = true
+        else:
+          case expandedBody[^1].kind
+          of tokPipe, tokSemicolon, tokAnd, tokOr, tokBackground:
+            expectCommand = true
+          else:
+            expectCommand = false
+        continue
+      result.add tok
+      if expectCommand and isAssignment(tok.value, tok.quoteKind):
+        expectCommand = true
+      else:
+        expectCommand = false
+    else:
+      result.add tok
+      case tok.kind
+      of tokRedirOut, tokRedirOutApp, tokRedirIn, tokBothOut, tokFdDup:
+        redirTarget = true
+      of tokPipe, tokSemicolon, tokAnd, tokOr, tokBackground:
+        expectCommand = true
+      else:
+        discard
+
+proc escapeBareWord(value: string): string =
+  for c in value:
+    if c in {' ', '\t', '\n', '|', ';', '&', '>', '<', '#', '\'', '"', '\\',
+             '$', '`', '(', ')', '*', '?', '[', ']', '{', '}', '!'}:
+      result.add '\\'
+    result.add c
+
+proc tokensToLine(tokens: seq[Token]): string =
+  for tok in tokens:
+    if result.len > 0 and not result.endsWith(' '):
+      result.add ' '
+    case tok.kind
+    of tokWord:
+      case tok.quoteKind
+      of qkSingle:
+        result.add "'" & tok.value & "'"
+      of qkDouble:
+        let esc = tok.value.replace("\\", "\\\\").replace("\"", "\\\"")
+        result.add "\"" & esc & "\""
+      else:
+        result.add escapeBareWord(tok.value)
+    of tokPipe:
+      result.add '|'
+    of tokSemicolon:
+      result.add ';'
+    of tokAnd:
+      result.add "&&"
+    of tokOr:
+      result.add "||"
+    of tokBackground:
+      result.add '&'
+    of tokRedirOut:
+      result.add '>'
+    of tokRedirOutApp:
+      result.add ">>"
+    of tokRedirIn:
+      result.add '<'
+    of tokBothOut:
+      result.add "&>"
+    of tokFdDup:
+      result.add tok.value
+    of tokEOF:
+      discard
+
+proc expandAliases*(line: string, aliases: TableRef[string, string]): string =
+  ## Returns `line` with command-position aliases expanded (recursively,
+  ## cycle-safe). With no aliases defined the line is returned unchanged.
+  if aliases == nil or aliases.len == 0:
+    return line
+  var toks: seq[Token] = @[]
+  for t in lexLine(line):
+    if t.kind != tokEOF:
+      toks.add t
+  result = tokensToLine(expandAliasTokens(toks, aliases, @[]))
