@@ -1,4 +1,4 @@
-version       = "0.1.2"
+version       = "0.1.3"
 author        = "George Lemon"
 description   = "A fast ZSH alternative"
 license       = "MIT"
