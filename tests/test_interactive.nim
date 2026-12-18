@@ -18,6 +18,19 @@ import std/[os, osproc, posix, strutils, sequtils, times, unittest, envvars,
     strtabs, tempfiles]
 import termios
 
+# This suite is driven by tests/test.nim (nimble test / clue test), which
+# builds krantz, sets KRANTZ, and forwards any filter argument. `clue
+# test` discovers every module in tests/, so without this guard it also
+# runs this file directly in parallel with the wrapper: two full PTY
+# suites at once, racing the wrapper's `clue build` of bin/krantz, which
+# presents as a hang. Direct use remains supported with KRANTZ set (see
+# the header comment above). Bare `krantz` itself would enter the
+# REPL, so the binary is only ever spawned here inside a pty.
+if getEnv("KRANTZ").len == 0:
+  echo "tests/test_interactive.nim: set KRANTZ to the krantz binary to " &
+    "run directly, or use nimble test / clue test."
+  quit(0)
+
 # --------------------------------------------------------------------------- #
 # pty bindings (Nim stdlib has no forkpty wrapper)
 # --------------------------------------------------------------------------- #
