@@ -894,6 +894,124 @@ suite "krantz interactive":
       checkpoint "prompt shows feature after switch"
       check "git:(feature)" in seg
 
+  test "local-binary":
+    let fix = newFixture()
+    defer: fix.cleanup()
+    let localBin = fix.work / "somebin"
+    writeFile(localBin, "#!/bin/sh\necho LOCAL:$1\n")
+    setFilePermissions(localBin, {fpUserExec, fpUserWrite, fpUserRead,
+        fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})
+    writeFile(fix.work / "notexec", "hi\n")
+    var sh = newShell(fix)
+    defer: sh.close()
+    require sh.waitPrompt()
+
+    # first-word completion offers executables from the current directory
+    var base = sh.output.len
+    sh.send("some" & TAB, t = 0.5)
+    checkpoint "some<TAB> completes local somebin by bare name"
+    check "somebin" in sh.segment(base)
+    sh.send(ESC, t = 0.3)
+    sh.send(bs(10), t = 0.3)
+
+    var seg = sh.runCmd("somebin hello")
+    checkpoint "bare local binary runs without ./"
+    check "LOCAL:hello" in seg
+
+    seg = sh.runCmd("somebin hello | tr a-z A-Z")
+    checkpoint "bare local binary works as first pipeline stage"
+    check "LOCAL:HELLO" in seg
+
+    seg = sh.runCmd("echo x | somebin")
+    checkpoint "bare local binary works as later pipeline stage"
+    check "LOCAL:" in seg
+
+    seg = sh.runCmd("./somebin hello")
+    checkpoint "./somebin still works"
+    check "LOCAL:hello" in seg
+
+    seg = sh.runCmd("notexec")
+    checkpoint "non-executable local file is not run"
+    check "command not found: notexec" in seg
+
+    # PATH must win over a same-named executable in the current directory
+    let pathBin = fix.bin / "somebin"
+    writeFile(pathBin, "#!/bin/sh\necho PATHBIN:$1\n")
+    setFilePermissions(pathBin, {fpUserExec, fpUserWrite, fpUserRead,
+        fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})
+    seg = sh.runCmd("somebin hello")
+    checkpoint "PATH binary wins over local one"
+    check "PATHBIN:hello" in seg
+
+  test "git-completion":
+    let repo = createTempDir("krantz-git-", "", "/tmp")
+    defer: removeDir(repo)
+    if not makeGitRepo(repo):
+      fail()
+    else:
+      let fix = newFixture()
+      defer: fix.cleanup()
+
+      block:
+        var sh = newShell(fix, cwd = repo)
+        defer: sh.close()
+        require sh.waitPrompt()
+
+        proc clearLine(s: var Shell) = s.send(bs(90), t = 0.4)
+
+        var base = sh.output.len
+        sh.send("git checkout fe" & TAB, t = 0.9)
+        checkpoint "git checkout fe<TAB> -> feature"
+        check "git checkout feature " in sh.segment(base)
+
+        sh.send(CR, t = 0.3)
+        discard sh.waitPrompt(base, timeout = 5.0)
+        checkpoint "completed checkout switches branch"
+        check "git:(feature)" in sh.segment(base)
+
+        base = sh.output.len
+        sh.send("git switch ma" & TAB, t = 0.9)
+        checkpoint "git switch ma<TAB> -> main"
+        check "git switch main " in sh.segment(base)
+
+        clearLine(sh)
+        base = sh.output.len
+        sh.send("git checkout " & TAB, t = 0.9)
+        checkpoint "git checkout <TAB> -> shortest branch first (main)"
+        check "git checkout main " in sh.segment(base)
+        base = sh.output.len
+        sh.send(TAB, t = 0.3)
+        checkpoint "second TAB cycles to feature"
+        check "git checkout feature " in sh.segment(base)
+
+        clearLine(sh)
+        base = sh.output.len
+        sh.send("git switch feture" & TAB, t = 0.9)
+        checkpoint "git switch feture<TAB> fuzzy -> feature"
+        check "git switch feature " in sh.segment(base)
+
+        clearLine(sh)
+        base = sh.output.len
+        sh.send("git che" & TAB, t = 0.5)
+        checkpoint "git che<TAB> -> checkout subcommand"
+        check "git checkout " in sh.segment(base)
+
+        clearLine(sh)
+        base = sh.output.len
+        sh.send("git checkout --d" & TAB, t = 0.5)
+        checkpoint "git checkout --d<TAB> -> --detach flag"
+        check "git checkout --detach " in sh.segment(base)
+
+      block:
+        var sh = newShell(fix)
+        defer: sh.close()
+        require sh.waitPrompt()
+        let base = sh.output.len
+        sh.send("git checkout " & TAB, t = 0.9)
+        let seg = sh.segment(base)
+        checkpoint "outside a repo, git checkout completes nothing (no files)"
+        check ("git checkout " in seg) and ("alpha" notin seg)
+
   test "chat-offline":
     let fix = newFixture()
     defer: fix.cleanup()
@@ -921,6 +1039,43 @@ suite "krantz interactive":
     let (output, code) = runCli(fix, ["complete", "src"])
     checkpoint "complete src -> src (no slash)"
     check code == 0 and output.splitLines().filterIt(it.len > 0) == @["src"]
+
+  test "cli-git-complete":
+    let repo = createTempDir("krantz-git-", "", "/tmp")
+    defer: removeDir(repo)
+    if not makeGitRepo(repo):
+      fail()
+    else:
+      let fix = newFixture()
+      defer: fix.cleanup()
+
+      let (outCheckout, _) = runCli(fix, ["complete", "git checkout fe"],
+          cwd = repo)
+      checkpoint "complete \"git checkout fe\" -> feature"
+      check outCheckout.splitLines().filterIt(it.len > 0) == @["feature"]
+
+      let (outSwitch, _) = runCli(fix, ["complete", "git", "switch", ""],
+          cwd = repo)
+      checkpoint "complete git switch <empty> -> main, feature (shortest first)"
+      check outSwitch.splitLines().filterIt(it.len > 0) == @["main", "feature"]
+
+      let (outSub, _) = runCli(fix, ["complete", "git che"], cwd = repo)
+      let subLines = outSub.splitLines().filterIt(it.len > 0)
+      checkpoint "complete \"git che\" -> checkout first"
+      check subLines.len > 0 and subLines[0] == "checkout"
+
+      # `git -C <dir>` must probe refs in <dir>, not in the current repo
+      let repo2 = createTempDir("krantz-git2-", "", "/tmp")
+      defer: removeDir(repo2)
+      if not makeGitRepo(repo2):
+        fail()
+      else:
+        discard execCmdEx("git branch zeta", workingDir = repo2,
+            env = cliEnv(fix))
+        let (outC, _) = runCli(fix,
+            ["complete", "git -C " & repo2 & " checkout ze"], cwd = repo)
+        checkpoint "complete \"git -C <dir> checkout ze\" -> zeta from <dir>"
+        check outC.splitLines().filterIt(it.len > 0) == @["zeta"]
 
   test "cli-config":
     let fix = newFixture()

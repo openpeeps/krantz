@@ -133,7 +133,7 @@ proc printUsage() =
   echo "  config deny list     List denied commands"
   echo "  config deny add      <cmd>  Add command to deny list"
   echo "  config deny remove   <cmd>  Remove command from deny list"
-  echo "  complete <word>      Generate shell completions"
+  echo "  complete <word...>   Generate shell completions (e.g. complete \"git checkout \")"
   echo "  llm <provider>       Store an LLM provider (address, key, model)"
   echo "  llm list             List configured LLM providers"
   echo "  llm use <provider>   Set the default LLM provider"
@@ -147,6 +147,28 @@ proc cmpShortestFirst(a, b: string): int =
   if result == 0: result = cmp(a, b)
 
 proc doComplete(word: string) =
+  # Context-aware form: `krantz complete "git checkout fe"` (or the same
+  # words unquoted) completes the last word against the words before it,
+  # which is how interactive git branch/subcommand completion is driven.
+  # A trailing space means the last word is empty (a fresh argument).
+  if word.contains(' '):
+    let words = word.splitWhitespace()
+    let (ctx, prefix) = if word.endsWith(' ') or word.endsWith('\t'):
+        (words, "")
+      elif words.len > 1:
+        (words[0..^2], words[^1])
+      elif words.len == 1:
+        (@[], words[0])
+      else:
+        (@[], "")
+    let (handled, gitCands) = gitCompletion(ctx, prefix)
+    if handled:
+      for c in gitCands:
+        echo c
+      return
+    doComplete(prefix)
+    return
+
   let expanded = word.expandTilde()
 
   # Phase 2: ends with / → list contents (no trailing slash on dirs)
@@ -230,9 +252,9 @@ proc dispatchCli(args: seq[string]) =
       quit(1)
   of "complete":
     if args.len >= 2:
-      doComplete(args[1])
+      doComplete(args[1..^1].join(" "))
     else:
-      stderr.writeLine "usage: krantz complete <word>"
+      stderr.writeLine "usage: krantz complete <word...>"
       quit(1)
   of "llm":
     if args.len >= 2 and args[1] == "list":

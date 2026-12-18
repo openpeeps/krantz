@@ -15,6 +15,17 @@ proc setpgid(pid: Pid, pgid: Pid): cint {.importc, header: "<unistd.h>".}
 proc tcsetpgrp(fd: cint, pgid: Pid): cint {.importc, header: "<unistd.h>".}
 proc tcgetpgrp(fd: cint): Pid {.importc, header: "<unistd.h>".}
 
+const X_OK = 1.cint
+
+proc isLocalExecutable(name: string): bool =
+  ## True when `name` (no slash) is an executable regular file in the
+  ## current directory, so a locally built binary runs by bare name
+  ## (`somebin`) without a leading `./` or `.` in `PATH`.
+  if name.len == 0 or name.contains('/'): return false
+  let path = "./" & name
+  if dirExists(path): return false
+  posix.access(path.cstring, X_OK) == 0
+
 proc sourceFile*(path: string): bool =
   var pipefds: array[2, cint]
   if posix.pipe(pipefds) != 0: return false
@@ -147,8 +158,16 @@ proc executePipeline*(pipe: Pipeline): int =
 
       let argv = toCstringArray(argvSeq)
       discard execvp(cstring(cmd.args[0]), argv)
+      var e = errno
 
-      let e = errno
+      # `PATH` lookup failed: fall back to an executable in the current
+      # directory. `PATH` is searched first by `execvp` above, so a local
+      # binary never shadows one found via `PATH`. Keep the first `errno`
+      # when there is no local executable (the probe below would clobber
+      # it, e.g. turning "command not found" into "Permission denied").
+      if isLocalExecutable(cmd.args[0]):
+        discard execvp(cstring("./" & cmd.args[0]), argv)
+        e = errno
       if e == ENOENT:
         stderr.writeLine("krantz: command not found: " & cmd.args[0])
         quit(127)

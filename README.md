@@ -18,6 +18,8 @@
 ## 😍 Key Features
 
 - Interactive REPL with line editing and tab completion
+- Git-aware completion: subcommands, branches/tags for checkout/switch/merge, remotes for push/pull
+- Local executables run by bare name (no `./` needed; `PATH` lookup still wins)
 - POSIX-style expansion: tilde, env vars, command substitution, glob (via delegated shell)
 - Variable assignment (`FOO=bar`) with `export` / `unset`
 - Pipelines, redirections, background processes, conditional operators
@@ -78,6 +80,19 @@ Emacs keybindings, history search (Ctrl-R), kill/yank ring, incremental search, 
 ```
 [3/3]'git clone '> git clone git@github.com:openpeeps/zaiku.git
 ```
+
+Executables in the current directory complete and run by bare name, no `./` prefix needed (`somebin<TAB>`, then `somebin args`). `PATH` is still searched first, so a same-named binary on `PATH` wins.
+
+Git completion cycles candidates with TAB like file completion (shortest first, fuzzy fallback):
+
+```
+git che<TAB>          -> checkout (also cherry-pick)
+git checkout <TAB>    -> cycles local/remote branches and tags
+git switch fe<TAB>    -> feature
+git checkout --d<TAB> -> --detach
+```
+
+The same logic is available from the CLI: `krantz complete "git checkout fe"` prints `feature`.
 
 ## Expansion
 
@@ -147,10 +162,6 @@ Ideas and planned features to evolve krantz into a full-featured ZSH/bash altern
 ### ❤ Contributions & Support
 - 🐛 Found a bug? [Create a new Issue](https://github.com/openpeeps/krantz/issues)
 - 👋 Wanna help? [Fork it!](https://github.com/openpeeps/krantz/fork)
-
-|  |  |
-|---|---|
-| <a href="https://opencode.ai/go?ref=BHMEEK48QX"><img src="https://github.com/openpeeps/pistachio/blob/main/.github/opencode.png" alt="OpenCode"></a> | Switch to **Open-Source LLMs** via OpenCode GO, choosing from a variety of powerful models such as DeepSeek, Qwen, Kimi, GLM-5, MiniMax, MiMo. 🍕 [Use our referral link to get started!](https://opencode.ai/go?ref=BHMEEK48QX)|
 
 ### 🎩 License
 GPLv3 license. [Made by Humans from OpenPeeps](https://github.com/openpeeps).<br>
